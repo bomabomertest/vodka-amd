@@ -74,9 +74,21 @@ if [ "$install" = 1 ]; then
     [ -f "$LARP_DIR/bin/vodka.exe" ] && [ ! -f "$LARP_DIR/bin/vodka.exe.bak" ] && cp "$LARP_DIR/bin/vodka.exe" "$LARP_DIR/bin/vodka.exe.bak"
     cp "$out/vodka.exe" "$out/larp_pages.so" "$LARP_DIR/bin/"
     # The replacement shaders compiled by the build (apps/larp/build.rs), over the release's.
+    # RETIRED replacements (crates/larp-gpu/src/shader_replace.rs) stay out of clean installs (#227),
+    # as scripts/build-release.sh does.
     if [ -d "$REPO/target/shader-replace" ]; then
         mkdir -p "$LARP_DIR/bin/shader-replace"
-        cp "$REPO/target/shader-replace/"* "$LARP_DIR/bin/shader-replace/"
+        retired="$(sed -n '/const RETIRED: &\[&str\] = &\[/,/\];/p' "$REPO/crates/larp-gpu/src/shader_replace.rs" |
+            grep -oE '"[0-9a-f]{16}\.(compute|pixel|vertex|mesh)"' | tr -d '"' || true)"
+        for f in "$REPO/target/shader-replace"/*; do
+            [ -f "$f" ] || continue
+            stem="${f##*/}"
+            stem="${stem%%.*}"
+            if grep -qxF "${stem,,}" <<<"$retired"; then
+                continue
+            fi
+            cp "$f" "$LARP_DIR/bin/shader-replace/"
+        done
     fi
     echo "installed into $LARP_DIR/bin"
 fi
