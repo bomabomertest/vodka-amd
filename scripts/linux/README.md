@@ -21,8 +21,9 @@ Tested on CachyOS (kernel 7.3), RX 9070 XT, Mesa 26.3.1 (RADV), Proton-CachyOS 1
 ## Known on Linux
 
 - **Exit 3 a few seconds after the first screen** with the vkd3d-proton Proton ships (Proton-CachyOS 11 20261015,
-  GE-Proton11-16): it turns one of larp's translated compute shaders (`23b874f86921fbbe`) into SPIR-V with
-  unstructured loop exits (`spirv-val`: "exits the loop ... but not via a structured exit"). Mesa's `spirv_to_nir`
+  GE-Proton11-16): it turns some of larp's translated compute shaders (`23b874f86921fbbe`,
+  `559fb027c6d5b1db`) into SPIR-V with unstructured loop exits (`spirv-val`: "exits the loop ... but not via a
+  structured exit"). Mesa's `spirv_to_nir`
   refuses it and RADV 26.3.1 then dereferences a NULL shader (`radv_shader.c:547`, in `vkCreateComputePipelines`);
   Wine logs `err:vulkan:vkCreateComputePipelines Exception 0xc0000005 in Unix call` (seen with
   `WINEDEBUG=err+all,warn+seh`). vkd3d-proton's master with dxil-spirv's new structurizer (commit
@@ -81,6 +82,8 @@ though `VirtualQuery` reports the mapping as private memory.
    ```bash
    scripts/linux/build-vkd3d.sh
    ```
+   If you would rather not build it, the official v3.2 or newer release's `x64/d3d12.dll` and
+   `x64/d3d12core.dll` also go beside `vodka.exe` and are taken over Proton's.
 2. Copy `play.conf.example.sh` to `~/.local/share/larp-proton/play.conf` and set `LARP_DIR`, `TITLE_EXE` and `PROTON`.
 3. Make the prefix once, then play:
    ```bash

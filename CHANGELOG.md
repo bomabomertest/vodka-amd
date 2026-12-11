@@ -9,6 +9,10 @@
 - Range-allocator free check and tint-lookup fixes, and `scripts/linux`
   build, run and dependency scripts (Proton, vkd3d-proton, RADV CU-mode
   patch).
+- vkd3d-proton 3.2's `d3d12.dll`/`d3d12core.dll` beside `vodka.exe` fix the
+  immediate exit 3: the older dxil-spirv structurizer turned the title's
+  compute shaders (`23b874f86921fbbe`, `559fb027c6d5b1db`) into invalid
+  SPIR-V, and RADV crashed in `vkCreateComputePipelines`.
 
 ## 0.5.5 — Warm Pipeline Manifest, Red Smoke Compiler Fix, Ray Reconstruction Moiré Fix, 16:10, Languages & Launcher Polish
 
