@@ -20,8 +20,8 @@ use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
-    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT, SEC_RESERVE,
+    UnmapViewOfFile, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -356,8 +356,9 @@ const PAGE: usize = 64 << 10;
 /// committed through any view, a page is committed for all.
 /// Then its bytes, which of its places hold a page, and whether it is the
 /// alias pool's ([`alias_pool_pages`]): a view of such a section is not
-/// committed when it is mapped.
-struct Section(HANDLE, Box<[std::sync::atomic::AtomicU64]>, usize, Mutex<Places>, bool);
+/// committed when it is mapped. Last, under Wine with [`direct`] on, a view
+/// of the whole section kept for [`Section::direct_from`] (0: none given).
+struct Section(HANDLE, Box<[std::sync::atomic::AtomicU64]>, usize, Mutex<Places>, bool, std::sync::OnceLock<usize>);
 
 /// The count of pages the title asks for its alias pool, 0 when not known
 /// ([`alias_pool_pages`]).
@@ -485,8 +486,50 @@ unsafe impl Sync for Section {}
 
 impl Drop for Section {
     fn drop(&mut self) {
+        if let Some(&window) = self.5.get()
+            && window != 0
+        {
+            // SAFETY: the whole-section view of `direct_from`; pages shown
+            // from it elsewhere stay (they are mappings of their own).
+            unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: window as *mut c_void }) };
+        }
         // SAFETY: our handle; views keep the section alive on their own.
         unsafe { CloseHandle(self.0) };
+    }
+}
+
+impl Section {
+    /// Under Wine with [`direct`] on: where the `n` pages from `index` on
+    /// are in a view of the whole section, mapped once and kept, to be
+    /// shown elsewhere by `mremap` ([`direct::show`]), the pages committed;
+    /// `None` when pages are views as on Windows (the alias pool's always:
+    /// its views stay uncommitted).
+    fn direct_from(&self, index: usize, n: usize) -> Option<usize> {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        if self.4 || !direct::on() || index + n > self.2 / PAGE {
+            return None;
+        }
+        let base = *self.5.get_or_init(|| {
+            use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
+            // SAFETY: the whole of a section we own.
+            unsafe { MapViewOfFile(self.0, FILE_MAP_WRITE, 0, 0, self.2) }.Value as usize
+        });
+        if base == 0 {
+            return None;
+        }
+        let committed = &self.1;
+        let missing = |i: usize| committed[i / 64].load(Acquire) >> (i % 64) & 1 == 0;
+        if (index..index + n).any(missing) {
+            let (at, len) = (base + index * PAGE, n * PAGE);
+            // SAFETY: pages of the whole-section view.
+            if unsafe { VirtualAlloc(at as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+                return None;
+            }
+            for i in index..index + n {
+                committed[i / 64].fetch_or(1 << (i % 64), Release);
+            }
+        }
+        Some(base + index * PAGE)
     }
 }
 
@@ -514,6 +557,10 @@ struct Physical {
     reservations: BTreeMap<usize, usize>,
     /// Mapped views by address: their length and what they show.
     views: BTreeMap<usize, (usize, Slice)>,
+    /// Of [`Physical::views`], those shown by [`direct`] (a committed
+    /// reservation of ours with the pages moved over it): freed, not
+    /// unmapped ([`unshow`]).
+    direct: std::collections::BTreeSet<usize>,
     /// The placeholders known to cover exactly a range (`map` needs no
     /// split there).
     placeholders: Placeholders,
@@ -697,7 +744,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     );
     // Every page of a section committed whole is committed.
     let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
-    let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
+    let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool, std::sync::OnceLock::new()));
     let mut physical = physical();
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
@@ -984,6 +1031,173 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     1
 }
 
+/// What [`show_direct`] did.
+enum Shown {
+    /// The pages are shown at the address.
+    Done,
+    /// The range is not exactly one placeholder: nothing changed.
+    NoPlaceholder,
+    /// The pages could not be moved there: nothing changed (a view is
+    /// mapped instead).
+    NotMoved,
+}
+
+/// [`map`] by [`direct`]: a committed reservation in place of the
+/// placeholder `[base, base + len)` (Wine makes it without a wineserver
+/// request), then the section's pages at `from` (its whole view) shown over
+/// it by `mremap`.
+fn show_direct(base: usize, len: usize, from: usize) -> Shown {
+    // SAFETY: replaces a placeholder of exactly `len` bytes at `base`; acts
+    // only on one.
+    let at = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            base as *const c_void,
+            len,
+            MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
+            PAGE_READWRITE,
+            std::ptr::null_mut(),
+            0,
+        )
+    } as usize;
+    if at != base {
+        return Shown::NoPlaceholder;
+    }
+    if direct::show(from, base, len) {
+        return Shown::Done;
+    }
+    static WARNED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if WARNED.fetch_add(1, Ordering::Relaxed) < 8 {
+        tracing::warn!(address = format_args!("{base:#x}"), len, "physical pages not shown by mremap: a view instead");
+    }
+    // SAFETY: the reservation just made, back to a placeholder.
+    unsafe { VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
+    Shown::NotMoved
+}
+
+/// Returns the mapping at `at` of `len` bytes to a placeholder: a view is
+/// unmapped, a reservation of [`show_direct`] (`shown`) freed. Nonzero if
+/// done.
+fn unshow(at: usize, len: usize, shown: bool) -> i32 {
+    // SAFETY: a mapping we made; it becomes a placeholder again.
+    unsafe {
+        if shown {
+            VirtualFree(at as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)
+        } else {
+            UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void }, MEM_PRESERVE_PLACEHOLDER)
+        }
+    }
+}
+
+/// Title pages shown without the wineserver (from VIctory-Linux's
+/// `victory_pages`). Under Wine, mapping a view into a placeholder and
+/// taking one away are wineserver requests that walk the server's list of
+/// the process's views under the lock over its memory map. Here the address
+/// gets a committed reservation of its own in place of the placeholder,
+/// which Wine makes without asking the server, and the section's pages are
+/// shown there by `mremap` from the section's whole view
+/// ([`Section::direct_from`]), through a small unix library of ours
+/// (`unix/larp_pages.rs`, `larp_pages.so` beside the program). Without that
+/// library, on Windows, or with `LARP_DIRECT_PAGES=0`, pages are views.
+mod direct {
+    use std::ffi::c_void;
+    use std::sync::LazyLock;
+
+    #[repr(C)]
+    struct Show {
+        from: usize,
+        bytes: usize,
+        at: usize,
+        result: isize,
+    }
+
+    /// The library's calls, by their place in its table.
+    const SHOW: u32 = 0;
+
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum: u16,
+        buffer: *const u16,
+    }
+
+    type Query = unsafe extern "system" fn(isize, *const c_void, i32, *mut c_void, usize, *mut usize) -> i32;
+    type Call = unsafe extern "system" fn(u64, u32, *mut c_void) -> i32;
+    /// `MemoryWineLoadUnixLibByName` (Wine 10.x and 11).
+    const LOAD_BY_NAME: i32 = 1002;
+
+    static LIBRARY: LazyLock<Option<(u64, Call)>> = LazyLock::new(|| {
+        let library = load();
+        tracing::info!(loaded = library.is_some(), "title pages shown without the wineserver (larp_pages.so)");
+        if library.is_some() {
+            larp_gpu::title_memory_direct();
+        }
+        library
+    });
+
+    fn on_wine() -> bool {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: plain lookups in ntdll, always loaded.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    }
+
+    fn load() -> Option<(u64, Call)> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        if !on_wine() || std::env::var_os("LARP_DIRECT_PAGES").is_some_and(|v| v == "0") {
+            return None;
+        }
+        let path = std::env::current_exe().ok()?.with_file_name("larp_pages.so");
+        if !path.is_file() {
+            return None;
+        }
+        let name: Vec<u16> = r"\??\".encode_utf16().chain(path.as_os_str().encode_wide()).collect();
+        let length = u16::try_from(name.len() * 2).ok()?;
+        let name = UnicodeString { length, maximum: length, buffer: name.as_ptr() };
+        // SAFETY: ntdll's exports by their own signatures; Wine's query takes
+        // the library's NT path and gives the module and the call handle.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            let query: Query = std::mem::transmute(GetProcAddress(ntdll, c"NtQueryVirtualMemory".as_ptr().cast())?);
+            let call = GetProcAddress(ntdll, c"__wine_unix_call_dispatcher".as_ptr().cast())? as *const *const c_void;
+            if (*call).is_null() {
+                return None;
+            }
+            let call: Call = std::mem::transmute(*call);
+            let mut out = [0u64; 2];
+            let status = query(
+                -1,
+                (&raw const name).cast(),
+                LOAD_BY_NAME,
+                out.as_mut_ptr().cast(),
+                size_of_val(&out),
+                std::ptr::null_mut(),
+            );
+            if status != 0 || out[1] == 0 {
+                tracing::warn!(status = format_args!("{status:#x}"), "larp_pages.so not loaded");
+                return None;
+            }
+            Some((out[1], call))
+        }
+    }
+
+    pub(super) fn on() -> bool {
+        LIBRARY.is_some()
+    }
+
+    /// Shows the shared pages mapped at `from` at `at` as well.
+    pub(super) fn show(from: usize, at: usize, bytes: usize) -> bool {
+        let Some((library, call)) = *LIBRARY else { return false };
+        let mut args = Show { from, bytes, at, result: 0 };
+        // SAFETY: the library's first call; `at` is the caller's reservation.
+        let status = unsafe { call(library, SHOW, (&raw mut args).cast()) };
+        status == 0 && args.result == at as isize
+    }
+}
+
 /// The most a view grows to by joining its neighbours ([`map_joined`]). A
 /// view is taken away and mapped again whole for every page that joins it
 /// and for every page of it the title changes, and for that moment none of
@@ -1061,10 +1275,8 @@ fn lift(physical: &mut Physical, at: usize) {
         return;
     };
     larp_gpu::title_memory_view_again(at, size);
-    // SAFETY: a view we mapped; it becomes a placeholder again.
-    let unmapped = larp_gpu::mapping_call(true, || unsafe {
-        UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void }, MEM_PRESERVE_PLACEHOLDER)
-    });
+    let shown = physical.direct.remove(&at);
+    let unmapped = larp_gpu::mapping_call(true, || unshow(at, size, shown));
     if unmapped != 0 {
         physical.placeholders.one(at, size);
     }
@@ -1134,7 +1346,24 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
     // SAFETY: maps the section in place of the placeholder that is exactly
     // the range; changes nothing where there is none.
     // (Timed with larp_gpu's memory-map calls in diagnostics builds.)
+    // Under Wine with [`direct`]: a committed reservation in place of the
+    // placeholder and the pages moved over it from the section's whole view
+    // (no wineserver request); a view if that fails.
+    let from = slice.section.direct_from(slice.index, len / PAGE);
+    let shown = std::cell::Cell::new(false);
     let replace = || {
+        shown.set(false);
+        if let Some(from) = from {
+            match larp_gpu::mapping_call(false, || show_direct(base, len, from)) {
+                Shown::Done => {
+                    shown.set(true);
+                    return MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void };
+                }
+                // Not one placeholder there: the caller splits, as for a view.
+                Shown::NoPlaceholder => return MEMORY_MAPPED_VIEW_ADDRESS { Value: std::ptr::null_mut() },
+                Shown::NotMoved => {}
+            }
+        }
         larp_gpu::mapping_call(false, || unsafe {
             MapViewOfFile3(
                 slice.section.0,
@@ -1203,11 +1432,15 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
     // A view now: no placeholder there.
     physical.placeholders.forget(base, len);
     if !commit(base, len, &slice) {
-        // SAFETY: the view just mapped, back to a placeholder.
-        if unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) } != 0 {
+        if unshow(base, len, shown.get()) != 0 {
             physical.placeholders.one(base, len);
         }
         return false;
+    }
+    if shown.get() {
+        physical.direct.insert(base);
+    } else {
+        physical.direct.remove(&base);
     }
     // New contents, read-write: the GPU side's copies no longer guard it.
     let (from, to) = (fresh.0.clamp(base, base + len), fresh.1.clamp(base, base + len));
@@ -1343,16 +1576,8 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         if gone_end < at + size {
             larp_gpu::title_memory_view_again(gone_end, at + size - gone_end);
         }
-        // SAFETY: a view we mapped; it becomes a placeholder again.
-        let unmapped = larp_gpu::mapping_call(true, || unsafe {
-            UnmapViewOfFile2(
-                GetCurrentProcess(),
-                MEMORY_MAPPED_VIEW_ADDRESS {
-                    Value: at as *mut c_void,
-                },
-                MEM_PRESERVE_PLACEHOLDER,
-            )
-        });
+        let shown = physical.direct.remove(&at);
+        let unmapped = larp_gpu::mapping_call(true, || unshow(at, size, shown));
         // A placeholder of exactly the view's range (what is mapped again
         // of it below splits it).
         if unmapped != 0 {

@@ -143,7 +143,7 @@ pub use host::{
     on_report, on_window_input, window_input,
 };
 pub use hostmem::title_wc_heap;
-pub use titleviews::title_memory_view;
+pub use titleviews::{title_memory_direct, title_memory_view};
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
 /// timed with our own memory-map calls in diagnostics builds.

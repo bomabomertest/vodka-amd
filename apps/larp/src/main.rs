@@ -12,6 +12,7 @@ mod inspect;
 mod mips;
 mod mods;
 mod pieces;
+mod range_allocator;
 mod run;
 mod shader;
 mod subrender;

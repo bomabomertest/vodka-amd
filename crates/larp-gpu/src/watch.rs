@@ -1962,6 +1962,11 @@ fn is_view(start: usize, end: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery,
     };
+    // Pages the runtime shows by `mremap` under Wine are private memory to
+    // the query's eye; the runtime told of them.
+    if crate::titleviews::shows_any(start, end) == Some(true) {
+        return true;
+    }
     let mut at = start;
     loop {
         // SAFETY: plain data filled in by the query.

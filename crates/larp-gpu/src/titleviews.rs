@@ -110,6 +110,28 @@ fn views() -> std::sync::MutexGuard<'static, Views> {
     VIEWS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Pages of title memory are shown by `mremap` under Wine (`larp_hle` xmem's
+/// `direct`, with `larp_pages.so`): to `VirtualQuery` they are private
+/// memory, not views. Set by the runtime when it first shows pages that way;
+/// then [`shows_any`] answers what the query cannot.
+static DIRECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The runtime shows title pages without views ([`DIRECT`]).
+pub fn title_memory_direct() {
+    DIRECT.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// With [`DIRECT`]: whether a page the runtime shows lies in `[start, end)`.
+/// `None` when pages are views (the system's answer holds).
+pub(crate) fn shows_any(start: usize, end: usize) -> Option<bool> {
+    if !DIRECT.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    let v = views();
+    let first = v.views.range(..=start).next_back().is_some_and(|(base, w)| base + w.0 > start);
+    Some(first || v.views.range(start..end).next().is_some())
+}
+
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
