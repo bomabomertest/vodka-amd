@@ -1,5 +1,15 @@
 # Changelog
 
+## Linux/xmem port (fork)
+
+- Linux/Proton port of this AMD fork on VODKA v0.5.5: `vodka.exe` under
+  Proton/vkd3d-proton with RADV, in a prefix of its own.
+- Direct pages for the title's write-combined heap and BVH arenas through
+  `larp_pages.so`; `LARP_DIRECT_PAGES=0` restores the Windows path.
+- Range-allocator free check and tint-lookup fixes, and `scripts/linux`
+  build, run and dependency scripts (Proton, vkd3d-proton, RADV CU-mode
+  patch).
+
 ## 0.5.5 — Warm Pipeline Manifest, Red Smoke Compiler Fix, Ray Reconstruction Moiré Fix, 16:10, Languages & Launcher Polish
 
 > **First launch after upgrading (~5–7 min one-time, >92% cache preserved):** Fixing the `narrow_guarded_selects` shader compiler bug triggers a one-time CPU DXIL re-translation and recompiles only the ~5% of pipelines (`~5,520` of `107,356`) whose DXIL actually changed — **over 92% of your existing D3D12 pipeline blobs remain cached on disk**. Every launch after that uses the new **Warm Pipeline Manifest** (`warm-manifest-v1.bin`) and completes startup in **~10 seconds**.

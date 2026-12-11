@@ -6,6 +6,12 @@ VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`
 
 **This repository and its release ZIP contain no original game files, game code, game assets, saves, caches, or proprietary SDK binaries.** Supply your own copy of the Xbox Series title. The project is independent of the game's developer and publisher. The layer uses replacement HLSL written by hand or adapted from the layer's own shader translation output. See `shaders/replace/README.md` in the source tree.
 
+## Linux (Proton / RADV) — xmem port
+
+This is a fork of **[PKMNPlatin/vodka-amd](https://github.com/PKMNPlatin/vodka-amd)** (VODKA v0.5.5 plus its AMD fixes) that adds a Linux/Proton port. `vodka.exe` runs under Proton/vkd3d-proton with RADV, and the title's write-combined heap and BVH arenas are backed by direct pages through a small `larp_pages.so` helper, so the wineserver is not in the mapping path. Windows behaviour is unchanged; `LARP_DIRECT_PAGES=0` restores the view-based path.
+
+Build and run scripts, dependencies and notes are in [`scripts/linux/README.md`](scripts/linux/README.md). As above, supply your own copy of the title.
+
 ## Community & support
 
 - Chat, help and news: [VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)
